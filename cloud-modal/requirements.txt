@@ -1,0 +1,24 @@
+# StillVoice "Studio Silence" Modal Backend Dependencies
+# All Python packages are MIT, Apache-2.0, BSD, or ISC licensed (zero GPL Python libs).
+
+# Web & Modal serverless runtime
+modal>=1.0.0,<2.0.0
+fastapi>=0.115.0,<1.0.0
+python-multipart>=0.0.12,<1.0.0
+uvicorn>=0.32.0,<1.0.0
+
+# Core audio & numerics (also used locally for dsp.py / test_local.py)
+numpy>=1.26.4,<2.0.0
+scipy>=1.13.1,<2.0.0
+soundfile>=0.12.1,<1.0.0
+
+# PyTorch stack (installed in Modal container images for model workers)
+# torch>=2.2.0,<2.6.0
+# torchaudio>=2.2.0,<2.6.0
+
+# Model workers (pinned inside dedicated Modal images in app.py)
+# clearvoice==0.1.2          # ClearerVoice-Studio MossFormer2_SE_48K (Apache-2.0, 48 kHz)
+# nara-wpe==0.0.11           # Single-channel WPE dereverberation (MIT)
+# resemble-enhance==0.0.1    # Resemble Enhance (MIT, 44.1 kHz)
+# deepfilternet==0.5.6       # DeepFilterNet3 (MIT / Apache-2.0, 48 kHz)
+# aic-sdk==4.0.0             # ai-coustics SDK (BYO per-request license key via X-AIC-License-Key)

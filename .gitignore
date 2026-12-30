@@ -1,0 +1,33 @@
+# Local build caches & IDE/tool dirs
+gradle-user/
+build-user/
+.codex/
+.gradle/
+.kotlin/
+**/build/
+local.properties
+.idea/
+*.iml
+
+# Packaged binaries (distributed via GitHub Releases, not git history)
+*.apk
+*.aab
+*.zip
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Secrets & signing keys
+.env
+.env.*
+*.jks
+*.keystore
+google-services.json
+
+# OS / logs
+*.log
+.DS_Store
+Thumbs.db
