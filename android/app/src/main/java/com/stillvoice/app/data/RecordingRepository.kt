@@ -162,7 +162,7 @@ class RecordingRepository(
         try {
             var maxTs = now
             db.rawQuery(
-                "SELECT MAX(created_at_ms) FROM variants WHERE recording_id = ?",
+                "SELECT MAX(created_at_ms) FROM processed_variants WHERE recording_id = ?",
                 arrayOf(recordingId)
             ).use { cursor ->
                 if (cursor.moveToFirst() && !cursor.isNull(0)) {
@@ -170,7 +170,7 @@ class RecordingRepository(
                 }
             }
             val cv = ContentValues().apply { put("created_at_ms", maxTs) }
-            db.update("variants", cv, "id = ? AND recording_id = ?", arrayOf(variantId, recordingId))
+            db.update("processed_variants", cv, "id = ? AND recording_id = ?", arrayOf(variantId, recordingId))
             val recCv = ContentValues().apply { put("updated_at_ms", maxTs) }
             db.update("recordings", recCv, "id = ?", arrayOf(recordingId))
             db.setTransactionSuccessful()

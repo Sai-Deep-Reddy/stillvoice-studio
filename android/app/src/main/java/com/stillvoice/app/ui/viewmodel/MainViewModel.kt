@@ -464,13 +464,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         publishEnhanceHistory(recording.id)
         viewModelScope.launch {
-            container.recordingRepository.promoteVariant(recording.id, prevId)
-            val updated = allRecordings.value.firstOrNull { it.id == recording.id }
-            val restored = updated?.variants?.firstOrNull { it.id == prevId }
-            if (updated != null && restored != null) {
-                container.abAudioPlayer.switchPreset(updated, restored.preset)
+            runCatching {
+                container.recordingRepository.promoteVariant(recording.id, prevId)
+                val updated = allRecordings.value.firstOrNull { it.id == recording.id }
+                val restored = updated?.variants?.firstOrNull { it.id == prevId }
+                if (updated != null && restored != null) {
+                    container.abAudioPlayer.switchPreset(updated, restored.preset)
+                }
+            }.onSuccess {
+                emitMessage("Undid enhancement")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Undo failed")
             }
-            emitMessage("Undid enhancement")
         }
     }
 
@@ -483,13 +488,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         publishEnhanceHistory(recording.id)
         viewModelScope.launch {
-            container.recordingRepository.promoteVariant(recording.id, nextId)
-            val updated = allRecordings.value.firstOrNull { it.id == recording.id }
-            val restored = updated?.variants?.firstOrNull { it.id == nextId }
-            if (updated != null && restored != null) {
-                container.abAudioPlayer.switchPreset(updated, restored.preset)
+            runCatching {
+                container.recordingRepository.promoteVariant(recording.id, nextId)
+                val updated = allRecordings.value.firstOrNull { it.id == recording.id }
+                val restored = updated?.variants?.firstOrNull { it.id == nextId }
+                if (updated != null && restored != null) {
+                    container.abAudioPlayer.switchPreset(updated, restored.preset)
+                }
+            }.onSuccess {
+                emitMessage("Redid enhancement")
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Redo failed")
             }
-            emitMessage("Redid enhancement")
         }
     }
 
