@@ -151,6 +151,35 @@ class RecordingRepository(
         _recordings.value = queryRecordings()
     }
 
+    /**
+     * Promotes an existing variant to be the latest/active variant (used for instant,
+     * lossless Enhance Undo/Redo without deleting or re-encoding any audio files).
+     */
+    suspend fun promoteVariant(recordingId: String, variantId: String) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            var maxTs = now
+            db.rawQuery(
+                "SELECT MAX(created_at_ms) FROM variants WHERE recording_id = ?",
+                arrayOf(recordingId)
+            ).use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                    maxTs = maxOf(now, cursor.getLong(0) + 1L)
+                }
+            }
+            val cv = ContentValues().apply { put("created_at_ms", maxTs) }
+            db.update("variants", cv, "id = ? AND recording_id = ?", arrayOf(variantId, recordingId))
+            val recCv = ContentValues().apply { put("updated_at_ms", maxTs) }
+            db.update("recordings", recCv, "id = ?", arrayOf(recordingId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        _recordings.value = queryRecordings()
+    }
+
     suspend fun deleteVariant(variant: ProcessedVariant) = withContext(Dispatchers.IO) {
         val db = dbHelper.writableDatabase
         db.delete("processed_variants", "id = ?", arrayOf(variant.id))

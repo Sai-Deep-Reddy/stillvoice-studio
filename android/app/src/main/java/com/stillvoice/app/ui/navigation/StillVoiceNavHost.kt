@@ -104,6 +104,7 @@ fun StillVoiceNavHost(
     val enhanceProgress by viewModel.enhanceProgress.collectAsState()
     val models by viewModel.models.collectAsState()
     val isAiRuntimeAvailable by viewModel.isAiRuntimeAvailable.collectAsState()
+    val enhanceHistoryFlags by viewModel.enhanceHistoryFlags.collectAsState()
     val cloudHealth by viewModel.cloudHealthResult.collectAsState()
     val isTestingCloud by viewModel.isTestingCloud.collectAsState()
 
@@ -205,6 +206,7 @@ fun StillVoiceNavHost(
             }
 
             composable(StillVoiceTab.ENHANCE.route) {
+                val impFlags = importedRecording?.let { enhanceHistoryFlags[it.id] } ?: (false to false)
                 ImportEnhanceScreen(
                     importedRecording = importedRecording,
                     isImporting = isImporting,
@@ -213,8 +215,12 @@ fun StillVoiceNavHost(
                     cloudConfigured = cloudConfigured,
                     activeDenoiserId = settings.activeDenoiserId,
                     defaultIsolationLevel = settings.defaultIsolationLevel,
+                    canUndoEnhance = impFlags.first,
+                    canRedoEnhance = impFlags.second,
                     onPickFile = onPickAudioFile,
-                    onEnhanceOptions = viewModel::enhanceWithOptions,
+                    onEnhanceOptions = { rec, opts, srcPreset -> viewModel.enhanceWithOptions(rec, opts, srcPreset) },
+                    onUndoEnhance = { importedRecording?.let(viewModel::undoEnhance) },
+                    onRedoEnhance = { importedRecording?.let(viewModel::redoEnhance) },
                     onCancelEnhance = viewModel::cancelEnhance,
                     onTogglePlay = { rec, preset -> viewModel.togglePlay(rec, preset) },
                     onSwitchPreviewPreset = { rec, preset -> viewModel.switchPlaybackPreset(rec, preset) },
@@ -294,6 +300,7 @@ fun StillVoiceNavHost(
                 val recId = entry.arguments?.getString("recordingId")
                 val rec = allRecordings.firstOrNull { it.id == recId }
                 if (rec != null) {
+                    val recFlags = enhanceHistoryFlags[rec.id] ?: (false to false)
                     PlayerEditorScreen(
                         recording = rec,
                         playbackState = playbackState,
@@ -301,6 +308,8 @@ fun StillVoiceNavHost(
                         cloudConfigured = cloudConfigured,
                         activeDenoiserId = settings.activeDenoiserId,
                         defaultIsolationLevel = settings.defaultIsolationLevel,
+                        canUndoEnhance = recFlags.first,
+                        canRedoEnhance = recFlags.second,
                         onBack = { navController.popBackStack() },
                         onShare = { viewModel.shareRecording(rec, playbackState.activePreset) },
                         onExport = { exportTarget = rec },
@@ -309,12 +318,17 @@ fun StillVoiceNavHost(
                         onSeekMs = viewModel::seekToMs,
                         onSkipByMs = viewModel::skipByMs,
                         onSwitchPreset = { preset -> viewModel.switchPlaybackPreset(rec, preset) },
-                        onRunEnhanceOptions = { opts -> viewModel.enhanceWithOptions(rec, opts) },
+                        onRunEnhanceOptions = { opts, srcPreset -> viewModel.enhanceWithOptions(rec, opts, srcPreset) },
+                        onUndoEnhance = { viewModel.undoEnhance(rec) },
+                        onRedoEnhance = { viewModel.redoEnhance(rec) },
                         onCancelEnhance = viewModel::cancelEnhance,
                         onPreviewTrimRange = { s, e -> viewModel.previewTrimRange(rec, s, e) },
                         onStopTrimPreview = viewModel::stopTrimPreview,
                         onExportTrimmed = { s, e, fade, rmPauses ->
                             viewModel.exportTrimmedCopy(rec, s, e, fade, rmPauses)
+                        },
+                        onExportEdited = { kept, fade, rmPauses, label ->
+                            viewModel.exportEditedCopy(rec, kept, fade, rmPauses, label)
                         },
                         onToggleSkipSilence = viewModel::setSkipSilence,
                         onSpeedChange = viewModel::setPlaybackSpeed,

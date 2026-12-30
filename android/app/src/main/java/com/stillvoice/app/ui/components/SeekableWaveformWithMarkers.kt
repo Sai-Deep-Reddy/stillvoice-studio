@@ -48,6 +48,7 @@ fun SeekableWaveformWithMarkers(
     markers: List<WaveformMarkerPin> = emptyList(),
     trimStartFraction: Float? = null,
     trimEndFraction: Float? = null,
+    cutRangesFraction: List<Pair<Float, Float>> = emptyList(),
     accentColor: Color = StillVoiceTheme.colors.brass,
     height: Dp = 176.dp,
 ) {
@@ -158,7 +159,9 @@ fun SeekableWaveformWithMarkers(
 
             val played = frac <= safeProgress
             val insideTrim = !hasTrim || (frac in tStart..tEnd)
+            val insideCut = cutRangesFraction.any { (cs, ce) -> frac >= cs && frac <= ce }
             val col = when {
+                insideCut -> colors.ember.copy(alpha = 0.28f)
                 !insideTrim -> outsideTrimColor
                 played -> playedColor
                 else -> unplayedColor
@@ -169,6 +172,33 @@ fun SeekableWaveformWithMarkers(
                 size = Size(barW, barH),
                 cornerRadius = corner,
             )
+        }
+
+        // Shaded ember overlays for deleted / cut-out clip segments
+        cutRangesFraction.forEach { (csRaw, ceRaw) ->
+            val cs = csRaw.coerceIn(0f, 1f)
+            val ce = ceRaw.coerceIn(cs, 1f)
+            if (ce > cs) {
+                val x1 = padX + cs * usableW
+                val x2 = padX + ce * usableW
+                drawRect(
+                    color = colors.ember.copy(alpha = 0.16f),
+                    topLeft = Offset(x1, 0f),
+                    size = Size((x2 - x1).coerceAtLeast(2f), h),
+                )
+                drawLine(
+                    color = colors.ember.copy(alpha = 0.72f),
+                    start = Offset(x1, 0f),
+                    end = Offset(x1, h),
+                    strokeWidth = 1.5.dp.toPx(),
+                )
+                drawLine(
+                    color = colors.ember.copy(alpha = 0.72f),
+                    start = Offset(x2, 0f),
+                    end = Offset(x2, h),
+                    strokeWidth = 1.5.dp.toPx(),
+                )
+            }
         }
 
         // Trim shading & vertical brass handles

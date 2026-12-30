@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.AudioFile
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Folder
@@ -82,8 +84,12 @@ fun ImportEnhanceScreen(
     cloudConfigured: Boolean,
     activeDenoiserId: String,
     defaultIsolationLevel: VoiceIsolationLevel = VoiceIsolationLevel.QUIET,
+    canUndoEnhance: Boolean = false,
+    canRedoEnhance: Boolean = false,
     onPickFile: () -> Unit,
-    onEnhanceOptions: (Recording, EnhanceOptions) -> Unit,
+    onEnhanceOptions: (Recording, EnhanceOptions, EnhancePreset) -> Unit,
+    onUndoEnhance: () -> Unit = {},
+    onRedoEnhance: () -> Unit = {},
     onCancelEnhance: () -> Unit,
     onTogglePlay: (Recording, EnhancePreset) -> Unit,
     onSwitchPreviewPreset: (Recording, EnhancePreset) -> Unit,
@@ -92,10 +98,17 @@ fun ImportEnhanceScreen(
     modifier: Modifier = Modifier,
 ) {
     val colors = StillVoiceTheme.colors
-    var options by remember(activeDenoiserId, defaultIsolationLevel) {
+    val recording = importedRecording
+    val latestVariant = recording?.latestVariant
+    var selectedSource by remember(recording?.id, latestVariant?.preset) {
+        mutableStateOf(
+            if (latestVariant != null) latestVariant.preset else EnhancePreset.ORIGINAL,
+        )
+    }
+    var options by remember(activeDenoiserId, defaultIsolationLevel, selectedSource) {
         mutableStateOf(
             EnhanceOptions(
-                noiseReduction = NoiseReductionLevel.NATURAL,
+                noiseReduction = if (selectedSource != EnhancePreset.ORIGINAL) NoiseReductionLevel.OFF else NoiseReductionLevel.NATURAL,
                 isolation = defaultIsolationLevel,
                 voiceClarity = VoiceClarityLevel.CLEAR,
                 wetDryMix = 1.0f,
@@ -106,10 +119,8 @@ fun ImportEnhanceScreen(
     }
 
     val scroll = rememberScrollState()
-    val recording = importedRecording
     val isEnhancing = enhanceProgress.isRunning &&
         (recording != null && enhanceProgress.recordingId == recording.id)
-    val latestVariant = recording?.latestVariant
     val isPlayingThis = recording != null &&
         playbackState.recordingId == recording.id &&
         playbackState.status == PlaybackStatus.PLAYING
@@ -240,19 +251,73 @@ fun ImportEnhanceScreen(
 
             Spacer(Modifier.height(16.dp))
 
-            // Step 2: Separated Noise Reduction & Voice Clarity + Fine-tune
+            // Step 2: Source picker (when Clean exists) + Separated Noise Reduction & Voice Clarity
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
                 color = colors.surfaceCard,
                 border = BorderStroke(1.dp, colors.border),
             ) {
-                EnhanceOptionsSelector(
-                    options = options,
-                    cloudConfigured = cloudConfigured,
-                    onOptionsChange = { options = it },
-                    modifier = Modifier.padding(16.dp),
-                )
+                Column(modifier = Modifier.padding(16.dp)) {
+                    if (latestVariant != null) {
+                        val srcOptions = listOf(
+                            SegmentedOption(EnhancePreset.ORIGINAL, "Original"),
+                            SegmentedOption(latestVariant.preset, "Clean"),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("ENHANCE FROM", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                            if (canUndoEnhance || canRedoEnhance) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Undo,
+                                        contentDescription = "Undo enhance",
+                                        tint = if (canUndoEnhance) colors.teal else colors.textMuted.copy(alpha = 0.35f),
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = canUndoEnhance, onClick = onUndoEnhance),
+                                    )
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Redo,
+                                        contentDescription = "Redo enhance",
+                                        tint = if (canRedoEnhance) colors.teal else colors.textMuted.copy(alpha = 0.35f),
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = canRedoEnhance, onClick = onRedoEnhance),
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        SegmentedPillRow(
+                            options = srcOptions,
+                            selected = if (srcOptions.any { it.value == selectedSource }) selectedSource else EnhancePreset.ORIGINAL,
+                            onSelect = { selectedSource = it },
+                            useTealAccent = selectedSource != EnhancePreset.ORIGINAL,
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(
+                            text = if (selectedSource != EnhancePreset.ORIGINAL) {
+                                "Builds on top of ${latestVariant.engineName}"
+                            } else {
+                                "Starts fresh from raw original audio"
+                            },
+                            style = MonoMicro,
+                            color = if (selectedSource != EnhancePreset.ORIGINAL) colors.teal else colors.textMuted,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                    }
+                    EnhanceOptionsSelector(
+                        options = options,
+                        cloudConfigured = cloudConfigured,
+                        onOptionsChange = { options = it },
+                    )
+                }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -321,7 +386,7 @@ fun ImportEnhanceScreen(
             } else {
                 Button(
                     enabled = !nothingSelected,
-                    onClick = { onEnhanceOptions(recording, options) },
+                    onClick = { onEnhanceOptions(recording, options, selectedSource) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp),
@@ -342,7 +407,8 @@ fun ImportEnhanceScreen(
                         text = when {
                             nothingSelected -> "Choose Noise or Clarity"
                             latestVariant == null -> "Clean Audio"
-                            else -> "Apply Changes"
+                            selectedSource != EnhancePreset.ORIGINAL -> "Apply to Clean"
+                            else -> "Apply to Original"
                         },
                         style = MaterialTheme.typography.labelLarge,
                     )

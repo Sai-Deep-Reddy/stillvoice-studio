@@ -3,6 +3,7 @@ package com.stillvoice.app.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,9 +23,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
@@ -66,6 +70,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.stillvoice.app.audio.CutRangeMs
+import com.stillvoice.app.audio.EditHistoryState
+import com.stillvoice.app.audio.EditRangeMath
+import com.stillvoice.app.audio.EditSnapshot
 import com.stillvoice.app.model.EnhanceOptions
 import com.stillvoice.app.model.EnhancePreset
 import com.stillvoice.app.model.EnhanceProgress
@@ -107,6 +115,8 @@ fun PlayerEditorScreen(
     cloudConfigured: Boolean,
     activeDenoiserId: String,
     defaultIsolationLevel: VoiceIsolationLevel = VoiceIsolationLevel.QUIET,
+    canUndoEnhance: Boolean = false,
+    canRedoEnhance: Boolean = false,
     onBack: () -> Unit,
     onShare: () -> Unit,
     onExport: () -> Unit,
@@ -115,11 +125,18 @@ fun PlayerEditorScreen(
     onSeekMs: (Long) -> Unit,
     onSkipByMs: (Long) -> Unit,
     onSwitchPreset: (EnhancePreset) -> Unit,
-    onRunEnhanceOptions: (EnhanceOptions) -> Unit,
+    onRunEnhanceOptions: (EnhanceOptions, EnhancePreset) -> Unit,
+    onUndoEnhance: () -> Unit = {},
+    onRedoEnhance: () -> Unit = {},
     onCancelEnhance: () -> Unit,
     onPreviewTrimRange: (startMs: Long, endMs: Long) -> Unit,
     onStopTrimPreview: () -> Unit,
     onExportTrimmed: (startMs: Long, endMs: Long, softFade: Boolean, removeLongPauses: Boolean) -> Unit,
+    onExportEdited: (keptRangesMs: List<CutRangeMs>, softFade: Boolean, removeLongPauses: Boolean, suffixLabel: String) -> Unit = { kept, fade, rmPauses, _ ->
+        val first = kept.firstOrNull()
+        val last = kept.lastOrNull()
+        if (first != null && last != null) onExportTrimmed(first.startMs, last.endMs, fade, rmPauses)
+    },
     onToggleSkipSilence: (Boolean) -> Unit,
     onSpeedChange: (Float) -> Unit,
     onAddMarker: (label: String) -> Unit,
@@ -129,10 +146,16 @@ fun PlayerEditorScreen(
     val colors = StillVoiceTheme.colors
     var activeSheet by remember { mutableStateOf(EditorSheetType.NONE) }
     var showRenameNotesDialog by remember { mutableStateOf(false) }
-    var trimStartFrac by remember(recording.id) { mutableFloatStateOf(0f) }
-    var trimEndFrac by remember(recording.id) { mutableFloatStateOf(1f) }
+    var editHistory by remember(recording.id) { mutableStateOf(EditHistoryState()) }
+    var selStartFrac by remember(recording.id) { mutableFloatStateOf(0f) }
+    var selEndFrac by remember(recording.id) { mutableFloatStateOf(1f) }
     var softFade by remember(recording.id) { mutableStateOf(true) }
-    var removeLongPauses by remember(recording.id) { mutableStateOf(false) }
+
+    val editState = editHistory.current
+    val trimStartFrac = editState.trimStartFrac
+    val trimEndFrac = editState.trimEndFrac
+    val cutRanges = editState.cutRanges
+    val removeLongPauses = editState.removeLongPauses
 
     val durationMs = recording.durationMs.coerceAtLeast(1L)
     val currentPosMs = if (playbackState.recordingId == recording.id) {
@@ -163,9 +186,9 @@ fun PlayerEditorScreen(
         }
     }
 
-    val cleanVariant = recording.variants.firstOrNull {
-        it.preset in setOf(EnhancePreset.NATURAL, EnhancePreset.STRONG, EnhancePreset.PODCAST)
-    }
+    val cleanVariant = recording.variants
+        .filter { it.preset in setOf(EnhancePreset.NATURAL, EnhancePreset.STRONG, EnhancePreset.PODCAST) }
+        .maxByOrNull { it.createdAtMs }
     val studioVariant = recording.variantFor(EnhancePreset.STUDIO_CLOUD)
     val abOptions = buildList {
         add(SegmentedOption(EnhancePreset.ORIGINAL, "Original"))
@@ -289,13 +312,42 @@ fun PlayerEditorScreen(
                     }
                 }
             } else if (activeVariant != null) {
-                VariantMetricsChip(
-                    variant = activeVariant,
+                Row(
                     modifier = Modifier.padding(bottom = 14.dp),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    VariantMetricsChip(variant = activeVariant)
+                    if (canUndoEnhance || canRedoEnhance) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                            contentDescription = "Undo enhancement",
+                            tint = if (canUndoEnhance) colors.teal else colors.textMuted.copy(alpha = 0.35f),
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = canUndoEnhance, onClick = onUndoEnhance),
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Redo,
+                            contentDescription = "Redo enhancement",
+                            tint = if (canRedoEnhance) colors.teal else colors.textMuted.copy(alpha = 0.35f),
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = canRedoEnhance, onClick = onRedoEnhance),
+                        )
+                    }
+                }
             }
 
-            // Hero waveform with perceptual dBFS scaling & marker ticks
+            // Hero waveform with perceptual dBFS scaling, cut overlays & marker ticks
+            val cutFracs = remember(cutRanges, durationMs) {
+                cutRanges.map {
+                    (it.startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) to
+                        (it.endMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                }
+            }
             SeekableWaveformWithMarkers(
                 peaks = displayPeaks,
                 progress = progress,
@@ -303,27 +355,56 @@ fun PlayerEditorScreen(
                 markers = markerPins,
                 trimStartFraction = trimStartFrac,
                 trimEndFraction = trimEndFrac,
+                cutRangesFraction = cutFracs,
                 accentColor = if (activePreset == EnhancePreset.ORIGINAL) colors.brass else colors.teal,
                 height = 180.dp,
             )
 
             Spacer(Modifier.height(10.dp))
 
-            // Monospace timestamps
+            // Monospace timestamps + quick Undo/Redo when edits exist
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(formatDurationShort(currentPosMs), style = MonoReadout, color = colors.textPrimary)
-                Text(
-                    text = when {
-                        playbackState.isPreviewingRange && playbackState.recordingId == recording.id -> "LOOPING TRIM"
-                        playbackState.playbackSpeed != 1.0f -> "${playbackState.playbackSpeed}×"
-                        else -> ""
-                    },
-                    style = MonoMicro,
-                    color = colors.brass,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (editHistory.canUndo || editHistory.canRedo) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                            contentDescription = "Undo edit",
+                            tint = if (editHistory.canUndo) colors.brass else colors.textMuted.copy(alpha = 0.35f),
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = editHistory.canUndo) { editHistory = editHistory.undo() },
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Redo,
+                            contentDescription = "Redo edit",
+                            tint = if (editHistory.canRedo) colors.brass else colors.textMuted.copy(alpha = 0.35f),
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = editHistory.canRedo) { editHistory = editHistory.redo() },
+                        )
+                    } else {
+                        Text(
+                            text = when {
+                                playbackState.isPreviewingRange && playbackState.recordingId == recording.id -> "LOOPING"
+                                cutRanges.isNotEmpty() -> "${cutRanges.size} CUT${if (cutRanges.size == 1) "" else "S"}"
+                                playbackState.playbackSpeed != 1.0f -> "${playbackState.playbackSpeed}×"
+                                else -> ""
+                            },
+                            style = MonoMicro,
+                            color = if (cutRanges.isNotEmpty()) colors.ember else colors.brass,
+                        )
+                    }
+                }
                 Text(formatDurationShort(durationMs), style = MonoReadout, color = colors.textMuted)
             }
 
@@ -412,8 +493,8 @@ fun PlayerEditorScreen(
             )
             EditorToolButton(
                 icon = Icons.Outlined.ContentCut,
-                label = "Edit",
-                highlighted = trimStartFrac > 0.005f || trimEndFrac < 0.995f || playbackState.skipSilenceEnabled,
+                label = if (cutRanges.isNotEmpty()) "Edit (${cutRanges.size})" else "Edit",
+                highlighted = editState.hasEdits() || playbackState.skipSilenceEnabled,
                 onClick = { activeSheet = EditorSheetType.EDIT },
             )
             EditorToolButton(
@@ -443,35 +524,73 @@ fun PlayerEditorScreen(
             cloudConfigured = cloudConfigured,
             activeDenoiserId = activeDenoiserId,
             defaultIsolationLevel = defaultIsolationLevel,
+            initialSourcePreset = activePreset,
+            cleanVariant = cleanVariant,
+            studioVariant = studioVariant,
+            canUndoEnhance = canUndoEnhance,
+            canRedoEnhance = canRedoEnhance,
             isEnhancing = isEnhancing,
-            onRunEnhanceOptions = { opts ->
-                onRunEnhanceOptions(opts)
+            onRunEnhanceOptions = { opts, srcPreset ->
+                onRunEnhanceOptions(opts, srcPreset)
                 activeSheet = EditorSheetType.NONE
             },
+            onUndoEnhance = onUndoEnhance,
+            onRedoEnhance = onRedoEnhance,
             onCancelEnhance = onCancelEnhance,
             onDismiss = { activeSheet = EditorSheetType.NONE },
         )
 
         EditorSheetType.EDIT -> EditSheet(
             durationMs = durationMs,
-            trimStartFrac = trimStartFrac,
-            trimEndFrac = trimEndFrac,
+            selStartFrac = selStartFrac,
+            selEndFrac = selEndFrac,
+            editHistory = editHistory,
             softFade = softFade,
-            removeLongPauses = removeLongPauses,
             isPreviewingRange = playbackState.isPreviewingRange &&
                 playbackState.recordingId == recording.id &&
                 playbackState.status == PlaybackStatus.PLAYING,
             skipSilence = playbackState.skipSilenceEnabled,
             speed = playbackState.playbackSpeed,
-            onTrimChange = { s, e ->
-                trimStartFrac = s
-                trimEndFrac = e
+            onSelectionChange = { s, e ->
+                selStartFrac = s
+                selEndFrac = e
+            },
+            onCutSelection = {
+                val cs = (selStartFrac * durationMs).toLong()
+                val ce = (selEndFrac * durationMs).toLong()
+                val merged = EditRangeMath.addAndMergeCut(cutRanges, CutRangeMs(cs, ce), durationMs)
+                if (merged != cutRanges) {
+                    editHistory = editHistory.commit(editState.copy(cutRanges = merged))
+                    selStartFrac = 0f
+                    selEndFrac = 1f
+                }
+            },
+            onTrimToSelection = {
+                editHistory = editHistory.commit(
+                    editState.copy(
+                        trimStartFrac = selStartFrac.coerceIn(0f, 1f),
+                        trimEndFrac = selEndFrac.coerceIn(selStartFrac, 1f),
+                    ),
+                )
+            },
+            onRemoveCut = { targetCut ->
+                editHistory = editHistory.commit(
+                    editState.copy(cutRanges = cutRanges.filterNot { it == targetCut }),
+                )
+            },
+            onUndo = {
+                editHistory = editHistory.undo()
+            },
+            onRedo = {
+                editHistory = editHistory.redo()
             },
             onSoftFadeChange = { softFade = it },
-            onRemoveLongPausesChange = { removeLongPauses = it },
+            onRemoveLongPausesChange = { enabled ->
+                editHistory = editHistory.commit(editState.copy(removeLongPauses = enabled))
+            },
             onPreviewToggle = {
-                val startMs = (trimStartFrac * durationMs).toLong()
-                val endMs = (trimEndFrac * durationMs).toLong()
+                val startMs = (selStartFrac * durationMs).toLong()
+                val endMs = (selEndFrac * durationMs).toLong()
                 val currentlyPreviewing = playbackState.isPreviewingRange &&
                     playbackState.recordingId == recording.id &&
                     playbackState.status == PlaybackStatus.PLAYING
@@ -481,21 +600,27 @@ fun PlayerEditorScreen(
                     onPreviewTrimRange(startMs, endMs)
                 }
             },
-            onExportTrimmed = {
+            onSaveEdited = {
                 onStopTrimPreview()
-                onExportTrimmed(
-                    (trimStartFrac * durationMs).toLong(),
-                    (trimEndFrac * durationMs).toLong(),
-                    softFade,
-                    removeLongPauses,
+                val kept = EditRangeMath.computeKeptRangesMs(
+                    durationMs = durationMs,
+                    trimStartFrac = trimStartFrac,
+                    trimEndFrac = trimEndFrac,
+                    cutRanges = cutRanges,
                 )
+                val suffix = when {
+                    cutRanges.isNotEmpty() -> "Edited"
+                    removeLongPauses -> "Cleaned"
+                    else -> "Trimmed"
+                }
+                onExportEdited(kept, softFade, removeLongPauses, suffix)
                 activeSheet = EditorSheetType.NONE
             },
-            onResetTrim = {
+            onResetAll = {
                 onStopTrimPreview()
-                trimStartFrac = 0f
-                trimEndFrac = 1f
-                removeLongPauses = false
+                editHistory = editHistory.commit(EditSnapshot())
+                selStartFrac = 0f
+                selEndFrac = 1f
             },
             onToggleSkipSilence = onToggleSkipSilence,
             onSpeedChange = onSpeedChange,
@@ -557,16 +682,37 @@ private fun EnhanceSheet(
     cloudConfigured: Boolean,
     activeDenoiserId: String,
     defaultIsolationLevel: VoiceIsolationLevel,
+    initialSourcePreset: EnhancePreset,
+    cleanVariant: com.stillvoice.app.model.ProcessedVariant?,
+    studioVariant: com.stillvoice.app.model.ProcessedVariant?,
+    canUndoEnhance: Boolean,
+    canRedoEnhance: Boolean,
     isEnhancing: Boolean,
-    onRunEnhanceOptions: (EnhanceOptions) -> Unit,
+    onRunEnhanceOptions: (EnhanceOptions, EnhancePreset) -> Unit,
+    onUndoEnhance: () -> Unit,
+    onRedoEnhance: () -> Unit,
     onCancelEnhance: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = StillVoiceTheme.colors
-    var options by remember(activeDenoiserId, defaultIsolationLevel) {
+    val sourceOptions = buildList {
+        add(SegmentedOption(EnhancePreset.ORIGINAL, "Original"))
+        if (cleanVariant != null) add(SegmentedOption(cleanVariant.preset, "Clean"))
+        if (studioVariant != null) add(SegmentedOption(EnhancePreset.STUDIO_CLOUD, "Studio"))
+    }
+    var selectedSource by remember(initialSourcePreset, cleanVariant?.id, studioVariant?.id) {
+        mutableStateOf(
+            if (sourceOptions.any { it.value == initialSourcePreset }) initialSourcePreset
+            else EnhancePreset.ORIGINAL,
+        )
+    }
+    val startsOnClean = selectedSource != EnhancePreset.ORIGINAL
+    var options by remember(activeDenoiserId, defaultIsolationLevel, startsOnClean) {
         mutableStateOf(
             EnhanceOptions(
-                noiseReduction = NoiseReductionLevel.NATURAL,
+                // When stacking on top of an already-denoised Clean clip, default Noise Removal OFF
+                // so the user doesn't accidentally double-denoise their voice.
+                noiseReduction = if (startsOnClean) NoiseReductionLevel.OFF else NoiseReductionLevel.NATURAL,
                 isolation = defaultIsolationLevel,
                 voiceClarity = VoiceClarityLevel.CLEAR,
                 wetDryMix = 1.0f,
@@ -595,8 +741,60 @@ private fun EnhanceSheet(
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 24.dp),
         ) {
-            Text("Enhance", style = MaterialTheme.typography.headlineMedium, color = colors.textPrimary)
-            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Enhance", style = MaterialTheme.typography.headlineMedium, color = colors.textPrimary)
+                if (canUndoEnhance || canRedoEnhance) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(onClick = onUndoEnhance, enabled = canUndoEnhance) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Undo,
+                                contentDescription = "Undo enhance",
+                                tint = if (canUndoEnhance) colors.teal else colors.textMuted.copy(alpha = 0.35f),
+                            )
+                        }
+                        IconButton(onClick = onRedoEnhance, enabled = canRedoEnhance) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Redo,
+                                contentDescription = "Redo enhance",
+                                tint = if (canRedoEnhance) colors.teal else colors.textMuted.copy(alpha = 0.35f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (sourceOptions.size > 1) {
+                Spacer(Modifier.height(14.dp))
+                Text("ENHANCE FROM", style = MaterialTheme.typography.labelSmall, color = colors.textMuted)
+                Spacer(Modifier.height(6.dp))
+                SegmentedPillRow(
+                    options = sourceOptions,
+                    selected = selectedSource,
+                    onSelect = { selectedSource = it },
+                    useTealAccent = selectedSource != EnhancePreset.ORIGINAL,
+                )
+                Spacer(Modifier.height(5.dp))
+                val chosenVariant = when (selectedSource) {
+                    EnhancePreset.STUDIO_CLOUD -> studioVariant
+                    EnhancePreset.ORIGINAL -> null
+                    else -> cleanVariant
+                }
+                Text(
+                    text = if (chosenVariant != null) {
+                        "Builds on top of ${chosenVariant.engineName}"
+                    } else {
+                        "Starts fresh from raw original audio"
+                    },
+                    style = MonoMicro,
+                    color = if (chosenVariant != null) colors.teal else colors.textMuted,
+                )
+            }
+
+            Spacer(Modifier.height(14.dp))
             EnhanceOptionsSelector(
                 options = options,
                 cloudConfigured = cloudConfigured,
@@ -614,13 +812,17 @@ private fun EnhanceSheet(
             } else {
                 Button(
                     enabled = !nothingSelected,
-                    onClick = { onRunEnhanceOptions(options) },
+                    onClick = { onRunEnhanceOptions(options, selectedSource) },
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.teal, contentColor = colors.onTeal),
                 ) {
                     Text(
-                        text = if (nothingSelected) "Choose Noise or Clarity" else "Apply Changes",
+                        text = when {
+                            nothingSelected -> "Choose Noise or Clarity"
+                            selectedSource != EnhancePreset.ORIGINAL -> "Apply to Clean"
+                            else -> "Apply to Original"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }
@@ -633,29 +835,45 @@ private fun EnhanceSheet(
 @Composable
 private fun EditSheet(
     durationMs: Long,
-    trimStartFrac: Float,
-    trimEndFrac: Float,
+    selStartFrac: Float,
+    selEndFrac: Float,
+    editHistory: EditHistoryState,
     softFade: Boolean,
-    removeLongPauses: Boolean,
     isPreviewingRange: Boolean,
     skipSilence: Boolean,
     speed: Float,
-    onTrimChange: (Float, Float) -> Unit,
+    onSelectionChange: (Float, Float) -> Unit,
+    onCutSelection: () -> Unit,
+    onTrimToSelection: () -> Unit,
+    onRemoveCut: (CutRangeMs) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
     onSoftFadeChange: (Boolean) -> Unit,
     onRemoveLongPausesChange: (Boolean) -> Unit,
     onPreviewToggle: () -> Unit,
-    onExportTrimmed: () -> Unit,
-    onResetTrim: () -> Unit,
+    onSaveEdited: () -> Unit,
+    onResetAll: () -> Unit,
     onToggleSkipSilence: (Boolean) -> Unit,
     onSpeedChange: (Float) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = StillVoiceTheme.colors
-    val startMs = (trimStartFrac * durationMs).toLong()
-    val endMs = (trimEndFrac * durationMs).toLong()
+    val editState = editHistory.current
+    val startMs = (selStartFrac * durationMs).toLong()
+    val endMs = (selEndFrac * durationMs).toLong()
     val minFrac = (200f / durationMs.coerceAtLeast(200L)).coerceAtMost(0.5f)
     val stepFrac = (500f / durationMs.coerceAtLeast(500L))
-    val hasChanges = trimStartFrac > 0.005f || trimEndFrac < 0.995f || removeLongPauses
+    val keptRanges = remember(editState, durationMs) {
+        EditRangeMath.computeKeptRangesMs(
+            durationMs = durationMs,
+            trimStartFrac = editState.trimStartFrac,
+            trimEndFrac = editState.trimEndFrac,
+            cutRanges = editState.cutRanges,
+        )
+    }
+    val keptDurationMs = EditRangeMath.totalKeptDurationMs(keptRanges)
+    val canSave = editState.hasEdits() && keptRanges.isNotEmpty()
+    val isSubSelection = selStartFrac > 0.005f || selEndFrac < 0.995f
     val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 
     ModalBottomSheet(
@@ -672,16 +890,45 @@ private fun EditSheet(
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 24.dp),
         ) {
-            Text("Edit & Playback", style = MaterialTheme.typography.headlineMedium, color = colors.textPrimary)
-            Spacer(Modifier.height(14.dp))
+            // Header with Undo / Redo buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Edit & Playback", style = MaterialTheme.typography.headlineMedium, color = colors.textPrimary)
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(
+                        onClick = onUndo,
+                        enabled = editHistory.canUndo,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Undo,
+                            contentDescription = "Undo",
+                            tint = if (editHistory.canUndo) colors.brass else colors.textMuted.copy(alpha = 0.35f),
+                        )
+                    }
+                    IconButton(
+                        onClick = onRedo,
+                        enabled = editHistory.canRedo,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Redo,
+                            contentDescription = "Redo",
+                            tint = if (editHistory.canRedo) colors.brass else colors.textMuted.copy(alpha = 0.35f),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
 
-            // Trim header
+            // Selection header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Trim Window", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
+                Text("Select Clip Range", style = MaterialTheme.typography.labelLarge, color = colors.textPrimary)
                 Text(
                     "${formatTenths(startMs)} – ${formatTenths(endMs)}",
                     style = MonoReadout,
@@ -690,10 +937,10 @@ private fun EditSheet(
             }
 
             RangeSlider(
-                value = trimStartFrac..trimEndFrac,
+                value = selStartFrac..selEndFrac,
                 onValueChange = { range ->
                     if (range.endInclusive - range.start >= minFrac) {
-                        onTrimChange(range.start, range.endInclusive)
+                        onSelectionChange(range.start, range.endInclusive)
                     }
                 },
                 colors = SliderDefaults.colors(
@@ -710,35 +957,136 @@ private fun EditSheet(
             ) {
                 NudgeControl(
                     label = "Start",
-                    onMinus = { onTrimChange((trimStartFrac - stepFrac).coerceIn(0f, trimEndFrac - minFrac), trimEndFrac) },
-                    onPlus = { onTrimChange((trimStartFrac + stepFrac).coerceIn(0f, trimEndFrac - minFrac), trimEndFrac) },
+                    onMinus = { onSelectionChange((selStartFrac - stepFrac).coerceIn(0f, selEndFrac - minFrac), selEndFrac) },
+                    onPlus = { onSelectionChange((selStartFrac + stepFrac).coerceIn(0f, selEndFrac - minFrac), selEndFrac) },
                 )
                 NudgeControl(
                     label = "End",
-                    onMinus = { onTrimChange(trimStartFrac, (trimEndFrac - stepFrac).coerceIn(trimStartFrac + minFrac, 1f)) },
-                    onPlus = { onTrimChange(trimStartFrac, (trimEndFrac + stepFrac).coerceIn(trimStartFrac + minFrac, 1f)) },
+                    onMinus = { onSelectionChange(selStartFrac, (selEndFrac - stepFrac).coerceIn(selStartFrac + minFrac, 1f)) },
+                    onPlus = { onSelectionChange(selStartFrac, (selEndFrac + stepFrac).coerceIn(selStartFrac + minFrac, 1f)) },
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
+
+            // Cut Out / Delete selection vs Keep Only (Trim)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    enabled = endMs - startMs >= 100L && isSubSelection,
+                    onClick = onCutSelection,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSubSelection) colors.ember.copy(alpha = 0.75f) else colors.border,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        tint = if (isSubSelection) colors.ember else colors.textMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Cut Out",
+                        color = if (isSubSelection) colors.ember else colors.textMuted,
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+                OutlinedButton(
+                    enabled = isSubSelection,
+                    onClick = onTrimToSelection,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSubSelection) colors.brass.copy(alpha = 0.75f) else colors.border,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ContentCut,
+                        contentDescription = null,
+                        tint = if (isSubSelection) colors.brass else colors.textMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Keep Only",
+                        color = if (isSubSelection) colors.brass else colors.textMuted,
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+
+            // Active cut segments list (tap × to restore any cut)
+            if (editState.cutRanges.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "CUT CLIPS (${editState.cutRanges.size}) · TAP × TO RESTORE",
+                    style = MonoMicro,
+                    color = colors.ember,
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    editState.cutRanges.forEach { cut ->
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onRemoveCut(cut) },
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.emberContainer.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, colors.ember.copy(alpha = 0.5f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "${formatTenths(cut.startMs)}–${formatTenths(cut.endMs)}",
+                                    style = MonoMicro,
+                                    color = colors.textPrimary,
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Restore cut clip",
+                                    tint = colors.ember,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             // Prominent Preview Selection Play/Pause button
             OutlinedButton(
                 onClick = onPreviewToggle,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
+                modifier = Modifier.fillMaxWidth().height(46.dp),
                 shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, if (isPreviewingRange) colors.teal else colors.brass.copy(alpha = 0.65f)),
+                border = BorderStroke(1.dp, if (isPreviewingRange) colors.teal else colors.border),
             ) {
                 Icon(
                     imageVector = if (isPreviewingRange) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
                     contentDescription = null,
-                    tint = if (isPreviewingRange) colors.teal else colors.brass,
+                    tint = if (isPreviewingRange) colors.teal else colors.textPrimary,
                     modifier = Modifier.size(20.dp),
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (isPreviewingRange) "Stop Selection Preview" else "Preview Selection (Loop)",
-                    color = if (isPreviewingRange) colors.teal else colors.brass,
+                    color = if (isPreviewingRange) colors.teal else colors.textPrimary,
                     style = MaterialTheme.typography.labelLarge,
                 )
             }
@@ -754,41 +1102,45 @@ private fun EditSheet(
                 Column {
                     SettingsToggleRow(
                         title = "Soft Fade In/Out",
-                        subtitle = "250 ms smooth edges on saved copy",
+                        subtitle = "250 ms edges + 22 ms smooth cut joins",
                         checked = softFade,
                         onCheckedChange = onSoftFadeChange,
                     )
                     HairlineDivider()
                     SettingsToggleRow(
                         title = "Remove Long Pauses",
-                        subtitle = "Trim dead air on saved copy",
-                        checked = removeLongPauses,
+                        subtitle = "Cuts pauses ≥0.7s (keeps ~0.3s gap)",
+                        checked = editState.removeLongPauses,
                         onCheckedChange = onRemoveLongPausesChange,
                         useTeal = true,
                     )
                 }
             }
 
-            if (hasChanges) {
+            if (editState.hasEdits()) {
                 Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     OutlinedButton(
-                        onClick = onResetTrim,
+                        onClick = onResetAll,
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(1.dp, colors.border),
                     ) {
                         Text("Reset", color = colors.textMuted)
                     }
                     Button(
-                        onClick = onExportTrimmed,
+                        enabled = canSave,
+                        onClick = onSaveEdited,
                         modifier = Modifier.weight(1f).height(46.dp),
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.brass, contentColor = colors.onBrass),
                     ) {
-                        Text(if (removeLongPauses) "Save Cleaned Copy" else "Save Trimmed Copy")
+                        Text(
+                            if (keptRanges.isEmpty()) "All Audio Cut"
+                            else "Save Copy (${formatDurationShort(keptDurationMs)})",
+                        )
                     }
                 }
             }
@@ -813,7 +1165,7 @@ private fun EditSheet(
             ) {
                 SettingsToggleRow(
                     title = "Skip Silence on Play",
-                    subtitle = "Jump past quiet pauses while listening",
+                    subtitle = "Skips pauses ≥0.9s with ~0.4s smooth gap",
                     checked = skipSilence,
                     onCheckedChange = onToggleSkipSilence,
                     useTeal = true,

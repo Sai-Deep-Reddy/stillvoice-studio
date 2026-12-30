@@ -147,6 +147,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isTestingCloud = MutableStateFlow(false)
     val isTestingCloud: StateFlow<Boolean> = _isTestingCloud.asStateFlow()
 
+    // Non-destructive Enhance version Undo/Redo stacks keyed by recordingId (stores variant IDs)
+    private val enhanceUndoMap = mutableMapOf<String, MutableList<String>>()
+    private val enhanceRedoMap = mutableMapOf<String, MutableList<String>>()
+    private val _enhanceHistoryFlags = MutableStateFlow<Map<String, Pair<Boolean, Boolean>>>(emptyMap())
+    val enhanceHistoryFlags: StateFlow<Map<String, Pair<Boolean, Boolean>>> = _enhanceHistoryFlags.asStateFlow()
+
+    private fun publishEnhanceHistory(recordingId: String) {
+        val canUndo = enhanceUndoMap[recordingId]?.isNotEmpty() == true
+        val canRedo = enhanceRedoMap[recordingId]?.isNotEmpty() == true
+        _enhanceHistoryFlags.value = _enhanceHistoryFlags.value + (recordingId to (canUndo to canRedo))
+    }
+
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
@@ -354,6 +366,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun enhanceWithOptions(
         recording: Recording,
         options: EnhanceOptions,
+        sourcePreset: EnhancePreset = EnhancePreset.ORIGINAL,
     ) {
         refreshContractsIfWired()
         val orchestrator = container.enhanceOrchestrator
@@ -385,21 +398,98 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 null
             }
-            val result = orchestrator.enhanceWithOptions(
-                recording = recording,
-                options = effectiveOptions,
-                cloudConfig = effectiveCloudConfig,
-            )
+
+            // Use the chosen source audio (Original master OR selected Clean/Studio variant!)
+            val sourceVariant = if (sourcePreset != EnhancePreset.ORIGINAL) {
+                recording.variantFor(sourcePreset)
+            } else {
+                null
+            }
+            val sourcePath = sourceVariant?.filePath?.takeIf { File(it).exists() }
+                ?: recording.originalFilePath
+            val previousLatestId = recording.latestVariant?.id
+
+            val result = if (orchestrator is com.stillvoice.app.processing.EnhanceOrchestrator &&
+                sourcePath != recording.originalFilePath
+            ) {
+                orchestrator.enhanceWithOptionsFromPath(
+                    recording = recording,
+                    inputWavPath = sourcePath,
+                    options = effectiveOptions,
+                    cloudConfig = effectiveCloudConfig,
+                )
+            } else {
+                orchestrator.enhanceWithOptions(
+                    recording = recording,
+                    options = effectiveOptions,
+                    cloudConfig = effectiveCloudConfig,
+                )
+            }
             result.onSuccess { variant ->
-                container.recordingRepository.saveVariant(variant)
-                val dropText = variant.noiseReductionDb?.takeIf { it > 0.2f }
+                val finalVariant = if (sourceVariant != null &&
+                    !variant.engineName.contains(sourceVariant.engineName, ignoreCase = true)
+                ) {
+                    variant.copy(engineName = "${sourceVariant.engineName} → ${variant.engineName}")
+                } else {
+                    variant
+                }
+                if (previousLatestId != null) {
+                    enhanceUndoMap.getOrPut(recording.id) { mutableListOf() }.add(previousLatestId)
+                    enhanceRedoMap[recording.id]?.clear()
+                    publishEnhanceHistory(recording.id)
+                }
+                container.recordingRepository.saveVariant(finalVariant)
+                val updated = allRecordings.value.firstOrNull { it.id == recording.id }
+                if (updated != null && playbackState.value.recordingId == recording.id) {
+                    container.abAudioPlayer.switchPreset(updated, finalVariant.preset)
+                }
+                val dropText = finalVariant.noiseReductionDb?.takeIf { it > 0.2f }
                     ?.let { " (-%.1f dB noise)".format(it) }.orEmpty()
-                emitMessage("Done · ${variant.engineName}$dropText")
+                val prefix = if (sourceVariant != null) "Stacked on Clean" else "Done"
+                emitMessage("$prefix · ${finalVariant.engineName}$dropText")
             }.onFailure { err ->
                 if (!err.message.orEmpty().contains("cancel", ignoreCase = true)) {
                     emitMessage(err.message ?: "Enhancement failed")
                 }
             }
+        }
+    }
+
+    fun undoEnhance(recording: Recording) {
+        val undoList = enhanceUndoMap[recording.id] ?: return
+        val prevId = undoList.removeLastOrNull() ?: return
+        val currentLatestId = recording.latestVariant?.id
+        if (currentLatestId != null && currentLatestId != prevId) {
+            enhanceRedoMap.getOrPut(recording.id) { mutableListOf() }.add(currentLatestId)
+        }
+        publishEnhanceHistory(recording.id)
+        viewModelScope.launch {
+            container.recordingRepository.promoteVariant(recording.id, prevId)
+            val updated = allRecordings.value.firstOrNull { it.id == recording.id }
+            val restored = updated?.variants?.firstOrNull { it.id == prevId }
+            if (updated != null && restored != null) {
+                container.abAudioPlayer.switchPreset(updated, restored.preset)
+            }
+            emitMessage("Undid enhancement")
+        }
+    }
+
+    fun redoEnhance(recording: Recording) {
+        val redoList = enhanceRedoMap[recording.id] ?: return
+        val nextId = redoList.removeLastOrNull() ?: return
+        val currentLatestId = recording.latestVariant?.id
+        if (currentLatestId != null && currentLatestId != nextId) {
+            enhanceUndoMap.getOrPut(recording.id) { mutableListOf() }.add(currentLatestId)
+        }
+        publishEnhanceHistory(recording.id)
+        viewModelScope.launch {
+            container.recordingRepository.promoteVariant(recording.id, nextId)
+            val updated = allRecordings.value.firstOrNull { it.id == recording.id }
+            val restored = updated?.variants?.firstOrNull { it.id == nextId }
+            if (updated != null && restored != null) {
+                container.abAudioPlayer.switchPreset(updated, restored.preset)
+            }
+            emitMessage("Redid enhancement")
         }
     }
 
@@ -501,6 +591,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.recordingRepository.renameRecording(recording.id, newTitle)
             container.recordingRepository.updateNotes(recording.id, notes)
             emitMessage("Details saved")
+        }
+    }
+
+    fun exportEditedCopy(
+        recording: Recording,
+        keptRangesMs: List<com.stillvoice.app.audio.CutRangeMs>,
+        softFade: Boolean = true,
+        removeLongPauses: Boolean = false,
+        suffixLabel: String = "Edited",
+    ) {
+        if (keptRangesMs.isEmpty()) {
+            emitMessage("Cannot save an empty edit (all audio was cut).")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            var tempFile: File? = null
+            runCatching {
+                val activePreset = if (playbackState.value.recordingId == recording.id) {
+                    playbackState.value.activePreset
+                } else {
+                    EnhancePreset.ORIGINAL
+                }
+                val sourceFile = File(recording.filePathFor(activePreset))
+                val newId = UUID.randomUUID().toString()
+                val outerFadeMs = if (softFade) 250L else 0L
+
+                val (outFile, meta) = if (removeLongPauses) {
+                    val tempId = "${newId}_tmp"
+                    val (editedFile, _) = container.audioFileStorage.exportKeptRangesToNewMaster(
+                        sourceWav = sourceFile,
+                        newRecordingId = tempId,
+                        keptRangesMs = keptRangesMs,
+                        joinFadeMs = 22L,
+                        outerFadeInMs = outerFadeMs,
+                        outerFadeOutMs = outerFadeMs,
+                    )
+                    tempFile = editedFile
+                    container.audioFileStorage.removeSilenceToNewMaster(
+                        sourceWav = editedFile,
+                        newRecordingId = newId,
+                        thresholdDb = minOf(settings.value.skipSilenceThresholdDb, -46f),
+                        minSilenceMs = 700L,
+                        padKeepMs = 160L,
+                    )
+                } else {
+                    container.audioFileStorage.exportKeptRangesToNewMaster(
+                        sourceWav = sourceFile,
+                        newRecordingId = newId,
+                        keptRangesMs = keptRangesMs,
+                        joinFadeMs = 22L,
+                        outerFadeInMs = outerFadeMs,
+                        outerFadeOutMs = outerFadeMs,
+                    )
+                }
+
+                val peaks = WavCodec.extractPeaks(outFile, WavCodec.DEFAULT_WAVEFORM_BARS)
+                val now = System.currentTimeMillis()
+                val copy = Recording(
+                    id = newId,
+                    title = "${recording.title} ($suffixLabel)",
+                    source = recording.source,
+                    originalFilePath = outFile.absolutePath,
+                    originalFileName = outFile.name,
+                    format = AudioFormat.WAV,
+                    sampleRateHz = meta.sampleRateHz,
+                    channels = meta.channels,
+                    durationMs = meta.durationMs,
+                    fileSizeBytes = outFile.length(),
+                    folderId = recording.folderId,
+                    peaks = peaks,
+                    createdAtMs = now,
+                    updatedAtMs = now,
+                )
+                container.recordingRepository.upsertRecording(copy)
+                copy
+            }.onSuccess { copy ->
+                emitMessage("Saved \"${copy.title}\"")
+                _events.tryEmit(UiEvent.OpenEditor(copy.id))
+            }.onFailure { err ->
+                emitMessage(err.message ?: "Edit save failed")
+            }.also {
+                tempFile?.let { container.audioFileStorage.deleteFileSafely(it.absolutePath) }
+            }
         }
     }
 

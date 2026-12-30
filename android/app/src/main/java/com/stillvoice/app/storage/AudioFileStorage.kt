@@ -400,17 +400,113 @@ object WavCodec {
     }
 
     /**
+     * Streaming multi-segment cut/trim exporter. Copies only [keptRangesMs] in order,
+     * applying a smooth raised-cosine fade (`joinFadeMs`) at every internal cut join
+     * (plus optional `outerFadeInMs` / `outerFadeOutMs`) so deleted clips never click or pop.
+     * Never modifies [sourceWav].
+     */
+    fun exportKeptRangesWavAtomic(
+        sourceWav: File,
+        targetWav: File,
+        keptRangesMs: List<com.stillvoice.app.audio.CutRangeMs>,
+        joinFadeMs: Long = 22L,
+        outerFadeInMs: Long = 0L,
+        outerFadeOutMs: Long = 0L
+    ): WavMetadata {
+        val meta = parseHeader(sourceWav)
+        val frameRanges = keptRangesMs.mapNotNull { seg ->
+            StorageValidators.computeTrimSampleRange(
+                totalSamples = meta.totalFrames,
+                sampleRateHz = meta.sampleRateHz,
+                startMs = seg.startMs,
+                endMs = seg.endMs
+            )
+        }
+        require(frameRanges.isNotEmpty()) { "Cannot save an empty edit (all audio was cut)." }
+
+        val totalKeptFrames = frameRanges.sumOf { it.last - it.first + 1L }
+        val totalDataBytes = totalKeptFrames * meta.bytesPerFrame
+        val joinFadeFrames = ((joinFadeMs.coerceAtLeast(0L) * meta.sampleRateHz) / 1000L).toInt()
+        val outerInFrames = ((outerFadeInMs.coerceAtLeast(0L) * meta.sampleRateHz) / 1000L).toInt()
+        val outerOutFrames = ((outerFadeOutMs.coerceAtLeast(0L) * meta.sampleRateHz) / 1000L).toInt()
+
+        StorageValidators.ensureParentExists(targetWav)
+        val tmp = File(targetWav.parentFile, ".${targetWav.name}.${System.nanoTime()}.tmp")
+        try {
+            RandomAccessFile(sourceWav, "r").use { raf ->
+                BufferedOutputStream(FileOutputStream(tmp), 64 * 1024).use { bos ->
+                    writeWavHeader(bos, totalDataBytes, meta.sampleRateHz, meta.channels, meta.bitsPerSample)
+                    val buffer = ByteArray(4096 * meta.bytesPerFrame)
+
+                    for (segIdx in frameRanges.indices) {
+                        val range = frameRanges[segIdx]
+                        val segFrames = range.last - range.first + 1L
+                        val maxSegFade = (segFrames / 2L).toInt().coerceAtLeast(0)
+                        val fIn = (if (segIdx == 0) outerInFrames else joinFadeFrames).coerceAtMost(maxSegFade)
+                        val fOut = (if (segIdx == frameRanges.lastIndex) outerOutFrames else joinFadeFrames).coerceAtMost(maxSegFade)
+                        val applyFades = meta.bitsPerSample == 16 && (fIn > 0 || fOut > 0)
+
+                        raf.seek(meta.dataOffsetBytes + range.first * meta.bytesPerFrame)
+                        var remaining = segFrames * meta.bytesPerFrame
+                        var cursor = 0L
+
+                        while (remaining > 0L) {
+                            val want = min(buffer.size.toLong(), remaining).toInt()
+                            val read = raf.read(buffer, 0, want)
+                            if (read <= 0) break
+
+                            if (applyFades) {
+                                val framesRead = read / meta.bytesPerFrame
+                                val bb = ByteBuffer.wrap(buffer, 0, framesRead * meta.bytesPerFrame).order(ByteOrder.LITTLE_ENDIAN)
+                                for (f in 0 until framesRead) {
+                                    val idx = cursor + f
+                                    var g = 1.0f
+                                    if (fIn > 0 && idx < fIn) {
+                                        g *= (0.5 * (1.0 - cos(PI * idx / fIn))).toFloat()
+                                    }
+                                    val rem = segFrames - 1L - idx
+                                    if (fOut > 0 && rem < fOut) {
+                                        g *= (0.5 * (1.0 - cos(PI * rem / fOut))).toFloat()
+                                    }
+                                    if (g < 0.9999f) {
+                                        val basePos = f * meta.bytesPerFrame
+                                        for (c in 0 until meta.channels) {
+                                            val off = basePos + c * 2
+                                            val s = bb.getShort(off).toInt()
+                                            bb.putShort(off, (s * g).roundToInt().coerceIn(-32768, 32767).toShort())
+                                        }
+                                    }
+                                }
+                                cursor += framesRead
+                            }
+
+                            bos.write(buffer, 0, read)
+                            remaining -= read
+                        }
+                    }
+                    bos.flush()
+                }
+            }
+            atomicReplace(tmp, targetWav)
+            return parseHeader(targetWav)
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        }
+    }
+
+    /**
      * Streaming dead-air silence remover. Cuts spans quieter than [thresholdDb] lasting
-     * at least [minSilenceMs], retaining [padKeepMs] padding on both sides with a short
-     * cosine crossfade at cut boundaries so edits never click or pop.
+     * at least [minSilenceMs], retaining [padKeepMs] padding on both sides with a smooth
+     * cosine crossfade at cut boundaries so edits never clip speech or click.
      * Never modifies [sourceWav].
      */
     fun removeSilenceWavAtomic(
         sourceWav: File,
         targetWav: File,
-        thresholdDb: Float = -40f,
-        minSilenceMs: Long = 450L,
-        padKeepMs: Long = 80L
+        thresholdDb: Float = -46f,
+        minSilenceMs: Long = 700L,
+        padKeepMs: Long = 160L
     ): WavMetadata {
         val meta = parseHeader(sourceWav)
         val totalFrames = meta.totalFrames
@@ -664,12 +760,32 @@ class AudioFileStorage(private val context: Context) {
         target to meta
     }
 
+    suspend fun exportKeptRangesToNewMaster(
+        sourceWav: File,
+        newRecordingId: String,
+        keptRangesMs: List<com.stillvoice.app.audio.CutRangeMs>,
+        joinFadeMs: Long = 22L,
+        outerFadeInMs: Long = 0L,
+        outerFadeOutMs: Long = 0L
+    ): Pair<File, WavMetadata> = withContext(Dispatchers.IO) {
+        val target = createMasterFile(newRecordingId)
+        val meta = WavCodec.exportKeptRangesWavAtomic(
+            sourceWav = sourceWav,
+            targetWav = target,
+            keptRangesMs = keptRangesMs,
+            joinFadeMs = joinFadeMs,
+            outerFadeInMs = outerFadeInMs,
+            outerFadeOutMs = outerFadeOutMs
+        )
+        target to meta
+    }
+
     suspend fun removeSilenceToNewMaster(
         sourceWav: File,
         newRecordingId: String,
-        thresholdDb: Float = -40f,
-        minSilenceMs: Long = 450L,
-        padKeepMs: Long = 80L
+        thresholdDb: Float = -46f,
+        minSilenceMs: Long = 700L,
+        padKeepMs: Long = 160L
     ): Pair<File, WavMetadata> = withContext(Dispatchers.IO) {
         val target = createMasterFile(newRecordingId)
         val meta = WavCodec.removeSilenceWavAtomic(sourceWav, target, thresholdDb, minSilenceMs, padKeepMs)

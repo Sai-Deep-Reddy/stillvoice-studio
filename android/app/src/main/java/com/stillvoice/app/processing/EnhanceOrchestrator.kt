@@ -86,6 +86,20 @@ class EnhanceOrchestrator(
         options: EnhanceOptions,
         cloudConfig: CloudConfig?,
         onProgress: ((EnhanceProgress) -> Unit)?
+    ): Result<ProcessedVariant> = enhanceWithOptionsFromPath(
+        recording = recording,
+        inputWavPath = recording.originalFilePath,
+        options = options,
+        cloudConfig = cloudConfig,
+        onProgress = onProgress
+    )
+
+    suspend fun enhanceWithOptionsFromPath(
+        recording: Recording,
+        inputWavPath: String,
+        options: EnhanceOptions,
+        cloudConfig: CloudConfig? = null,
+        onProgress: ((EnhanceProgress) -> Unit)? = null
     ): Result<ProcessedVariant> {
         val baseDir = processedDir ?: File(recording.originalFilePath).parentFile?.let {
             File(it.parentFile ?: it, "processed")
@@ -98,7 +112,7 @@ class EnhanceOrchestrator(
             "${recording.id}_${preset.id}_${System.currentTimeMillis()}.wav"
         )
         return enhanceFileWithOptions(
-            inputWavPath = recording.originalFilePath,
+            inputWavPath = inputWavPath,
             outputWavPath = outFile.absolutePath,
             recordingId = recording.id,
             options = options,

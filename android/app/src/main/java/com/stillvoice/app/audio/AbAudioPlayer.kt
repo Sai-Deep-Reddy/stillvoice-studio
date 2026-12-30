@@ -45,14 +45,23 @@ class AbAudioPlayer {
     private var progressJob: Job? = null
     private var silenceScanJob: Job? = null
 
-    /** Chunk peak envelope (50 ms bins) for skip-silence scanning. */
+    /** Chunk peak envelope (50 ms bins) for adaptive skip-silence scanning. */
     @Volatile
     private var silenceBins: FloatArray = FloatArray(0)
-    private val silenceBinMs = 50L
+    @Volatile
+    private var effectiveSkipThreshold: Float? = null
+    private val silenceBinMs = SilenceSkipPlanner.DEFAULT_BIN_MS
     private var silenceThresholdLinear: Float = 10.0.pow(-42.0 / 20.0).toFloat()
+    private var lastSkipSeekAtMs: Long = 0L
 
     fun setSkipSilenceThresholdDb(thresholdDb: Float) {
         silenceThresholdLinear = 10.0.pow((thresholdDb.coerceIn(-60f, -20f) / 20.0)).toFloat()
+        if (silenceBins.isNotEmpty()) {
+            effectiveSkipThreshold = SilenceSkipPlanner.computeAdaptiveThreshold(
+                silenceBins,
+                silenceThresholdLinear
+            )
+        }
     }
 
     fun loadRecording(
@@ -378,10 +387,13 @@ class AbAudioPlayer {
 
             // Pre-scan silence energy envelope asynchronously (cancelling any stale scan)
             silenceBins = FloatArray(0)
+            effectiveSkipThreshold = null
             silenceScanJob = scope.launch(Dispatchers.IO) {
                 val bins = computeSilenceBins(file, dur)
+                val adaptive = SilenceSkipPlanner.computeAdaptiveThreshold(bins, silenceThresholdLinear)
                 if (currentFilePath == file.absolutePath) {
                     silenceBins = bins
+                    effectiveSkipThreshold = adaptive
                 }
             }
 
@@ -418,12 +430,29 @@ class AbAudioPlayer {
                         continue
                     }
                 } else if (st.skipSilenceEnabled && silenceBins.isNotEmpty()) {
-                    val jumpTarget = findNextNonSilentMs(pos)
-                    if (jumpTarget != null && jumpTarget - pos >= 180L) {
-                        runCatching { mp.seekTo(jumpTarget.toInt()) }
-                        _state.update { it.copy(positionMs = jumpTarget) }
-                        delay(45L)
-                        continue
+                    val nowMs = System.currentTimeMillis()
+                    val activeThresh = effectiveSkipThreshold
+                    if (activeThresh != null && nowMs - lastSkipSeekAtMs >= 500L) {
+                        val jumpTarget = SilenceSkipPlanner.findNextJumpTargetMs(
+                            bins = silenceBins,
+                            binMs = silenceBinMs,
+                            currentPosMs = pos,
+                            durationMs = st.durationMs,
+                            thresholdLinear = activeThresh
+                        )
+                        if (jumpTarget != null) {
+                            lastSkipSeekAtMs = nowMs
+                            // Soft mute across MediaPlayer seek avoids click/pop when joining clips
+                            runCatching {
+                                mp.setVolume(0f, 0f)
+                                mp.seekTo(jumpTarget.toInt())
+                            }
+                            _state.update { it.copy(positionMs = jumpTarget) }
+                            delay(28L)
+                            runCatching { mp.setVolume(1f, 1f) }
+                            delay(22L)
+                            continue
+                        }
                     }
                 }
 
@@ -458,22 +487,5 @@ class AbAudioPlayer {
         if (durationMs <= 0L) return FloatArray(0)
         val count = ((durationMs / silenceBinMs) + 1L).toInt().coerceIn(1, 24_000)
         return runCatching { WavCodec.extractPeaks(file, count) }.getOrDefault(FloatArray(0))
-    }
-
-    private fun findNextNonSilentMs(currentPosMs: Long): Long? {
-        val bins = silenceBins
-        if (bins.isEmpty()) return null
-        val startIdx = (currentPosMs / silenceBinMs).toInt().coerceIn(0, bins.lastIndex)
-        if (abs(bins[startIdx]) >= silenceThresholdLinear) return null
-
-        var i = startIdx
-        while (i < bins.size && bins[i] < silenceThresholdLinear) {
-            i++
-        }
-        return if (i - startIdx >= 4 && i < bins.size) {
-            (i * silenceBinMs).coerceAtMost(_state.value.durationMs)
-        } else {
-            null
-        }
     }
 }
